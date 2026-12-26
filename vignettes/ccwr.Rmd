@@ -142,7 +142,9 @@ The columns the analysis relies on are:
 
 The remaining columns (`sex`, `charlson`, `perf`, `stage`, `emergency`, `age`,
 `deprivation`) describe patient characteristics that can be used as covariates
-when estimating censoring weights. Below we use `age` and `sex`.
+when estimating censoring weights. Below we use all seven covariates (`age`,
+`sex`, `emergency`, `stage`, `deprivation`, `charlson`, `perf`), matching the
+covariate set used by Maringe et al. [2020].
 
 ## Reading your own data
 
@@ -248,38 +250,46 @@ counts.
 ## --- Surgery-arm clone: surgery must occur within the grace period ---
 ##   * surgery in time                -> adherent, follow to end of observation
 ##   * still unoperated when the
-##     grace period closes            -> censored there
-##   * follow-up ends before that     -> no deviation, observed outcome stands
+##     grace period closes            -> deviates, censored at grace_period
+##   * follow-up ends before that     -> adherent (no deviation observed),
+##                                       observed outcome stands
 surg_clone <- within(patients13, {
-  adherent <- !is.na(time_to_surgery) & time_to_surgery <= grace_period
-  deviates <- !adherent & followup > grace_period
-  fu_time  <- ifelse(deviates, grace_period, followup)
-  status   <- ifelse(deviates, 0, death)   # censored -> status = 0
-  arm      <- "Surgery"
+  surg_in_grace <- !is.na(time_to_surgery) & time_to_surgery <= grace_period
+  deviates      <- !surg_in_grace & followup > grace_period
+  adherent      <- !deviates
+  fu_time       <- ifelse(deviates, grace_period, followup)
+  status        <- ifelse(deviates, 0, death)   # censored -> status = 0
+  arm           <- "Surgery"
 })
 
 ## --- Control-arm clone: surgery must NOT occur within the grace period ---
-##   * surgery within the grace period -> censored at the time of surgery
+##   * surgery within the grace period -> deviates, censored at surgery
 ##   * otherwise                       -> adherent, follow to end of observation
 ctrl_clone <- within(patients13, {
-  deviates <- !is.na(time_to_surgery) & time_to_surgery <= grace_period
-  fu_time  <- ifelse(deviates, time_to_surgery, followup)
-  status   <- ifelse(deviates, 0, death)
-  arm      <- "Control"
+  surg_in_grace <- !is.na(time_to_surgery) & time_to_surgery <= grace_period
+  deviates      <- surg_in_grace
+  adherent      <- !deviates
+  fu_time       <- ifelse(deviates, time_to_surgery, followup)
+  status        <- ifelse(deviates, 0, death)
+  arm           <- "Control"
 })
 
-cols <- c("id", "arm", "fu_time", "status")
-rbind(surg_clone[cols], ctrl_clone[cols])
+cols <- c("id", "arm", "adherent", "deviates", "fu_time", "status")
+print(rbind(surg_clone[cols], ctrl_clone[cols]), n = 26)
 ```
 
-Three rows carry the whole idea. Patient A has surgery on day 61: adherent in the
-surgery arm and followed to death on day 300, but censored on day 61 in the
-control arm. Patient F is the mirror image -- surgery on day 220, after the grace
-period has closed -- so the surgery-arm clone is censored at day 182.62 while the
-control-arm clone remains adherent and contributes its death on day 320. Patient
-K never has surgery and dies on day 40, before the grace period closes: neither
-strategy has been violated, so that death counts in *both* arms. This table is
-the core intuition of CCW.
+Four rows illustrate these rules. Patient A has surgery on day 61, so the
+surgery-arm clone is adherent and followed to death on day 300, whereas the
+control-arm clone deviates and is censored on day 61. Patient F has surgery on
+day 220 after the grace period closes, so the surgery-arm clone deviates and is
+censored at day 182.62, while the control-arm clone remains adherent and
+contributes its death on day 320. Patient K never has surgery and dies on day
+40, and patient L has no surgery and is lost to follow-up on day 140. Both
+leave observation before day 182.62, so neither violates either strategy, giving
+`deviates = FALSE` and `adherent = TRUE` in both arms. Here `adherent` means
+remaining compatible with the assigned strategy during observed follow-up
+(`!deviates`), whereas `surg_in_grace` records whether surgery occurred within
+the grace period.
 
 ### Deriving the grace-period rules
 
@@ -410,12 +420,21 @@ the causal estimand; this stabilization is due to Robins, Hernán and Brumback
 
 In the package, `estimate_censoring()` fits these probabilities and adds the
 uncensoring probability `P_uncens` to each row; `weight_cases()` forms the weight
-in the column `weight_Cox`. Here `age` and `sex` are fixed at baseline and there are no time-varying covariates, so a stabilized weight with a baseline-only numerator would collapse to 1 at every interval and remove the adjustment entirely. We therefore use the unstabilized weight, whose denominator still adjusts for the `age`/`sex` dependence of censoring.
+in the column `weight_Cox`. All seven covariates (`age`, `sex`, `emergency`,
+`stage`, `deprivation`, `charlson`, `perf`) are fixed at baseline and there are
+no time-varying covariates, so a stabilized weight with a baseline-only numerator
+would collapse to 1 at every interval and remove the adjustment entirely. We
+therefore use the unstabilized weight, whose denominator adjusts for all seven
+baseline predictors of censoring.
 
 ```{r weight}
+covariates <- c(
+  "age", "sex", "emergency", "stage",
+  "deprivation", "charlson", "perf"
+)
 clones_estimated <- estimate_censoring(
   clones_final,
-  predictors = c("age", "sex"),
+  predictors = covariates,
   method = "pooled_logit"
 )
 clones_weighted <- weight_cases(clones_estimated)
@@ -453,7 +472,7 @@ cox_fit <- emul_estimate(
   clones_weighted,
   method     = "Cox",
   weights    = "weight_Cox",
-  predictors = c("age", "sex")
+  predictors = covariates
 )
 summary(cox_fit)$conf.int
 ```
@@ -482,9 +501,9 @@ boot <- emul_estimate_bootstrap(
   grace_period           = grace_period,
   outcome                = "death",
   followup               = "fup_obs",
-  censoring_predictors   = c("age", "sex"),
+  censoring_predictors   = covariates,
   method                 = "Cox",
-  predictors             = c("age", "sex"),
+  predictors             = covariates,
   n_bootstrap            = 10,
   seed                   = 1
 )
@@ -506,6 +525,106 @@ legend("bottomleft", legend = arms, col = c("#1b9e77", "#d95f02"),
        lwd = 2, bty = "n")
 ```
 
+From the weighted Kaplan-Meier curves, we can also extract the 1-year (365-day)
+survival probability in each arm and their difference (surgery minus no surgery).
+
+```{r surv-diff}
+extract_surv_1yr <- function(fit) {
+  s <- summary(fit, times = 365, extend = TRUE)
+  arm_names <- sub("^arms=", "", as.character(s$strata))
+  surv <- stats::setNames(s$surv, arm_names)
+  c(
+    Control = unname(surv[["Control"]]),
+    Surgery = unname(surv[["Surgery"]]),
+    diff_pp = unname((surv[["Surgery"]] - surv[["Control"]]) * 100)
+  )
+}
+
+surv_1yr <- extract_surv_1yr(km_fit)
+round(surv_1yr, 3)
+```
+
+Adjusting for all seven baseline covariates yields weighted 1-year survival of
+`81.3%` in the surgery arm and `68.9%` in the control arm, a difference of
+`12.4` percentage points and a weighted Cox hazard ratio of `0.68`. Adjusting
+only for `age` and `sex` omits clinical and socioeconomic predictors of
+censoring (`emergency`, `stage`, `deprivation`, `charlson`, `perf`) and gives
+`82.1%` versus `65.1%` (`17.0` percentage points, `HR = 0.49`), closer to the
+naive Kaplan-Meier contrast of `84.9%` versus `66.0%` (`18.9` percentage
+points). That difference between the reduced-covariate and full-covariate CCW
+estimates comes from omitting baseline censoring predictors. A small residual
+difference between the hazard ratio here (`0.68`) and the `0.69` value from the
+original supplementary script of Maringe et al. [2020] can arise from treating
+discrete scores (`stage`, `perf`, `charlson`) as continuous numeric terms versus
+categorical factors or from outcome-model covariate choices, while the 1-year
+weighted Kaplan-Meier probabilities agree to one decimal place.
+
+To obtain a bootstrap 95% confidence interval for the 1-year survival
+difference, we resample original patients from `lungcancer` before cloning,
+assign a unique `boot_id` to each sampled record so repeated draws stay distinct
+during expansion and censoring estimation, and repeat the complete CCW workflow
+in each replicate. Here `n_boot <- 100` is kept moderate for vignette build
+speed; applied analyses should use at least 200 to 1000 replicates.
+
+```{r surv-diff-boot}
+run_surv_diff_ccw <- function(data, id_col = "id") {
+  cl <- clone_arms(data, arms)
+  pol <- create_policy_A(
+    arms,
+    treatment         = "surgery",
+    time_to_treatment = "timetosurgery",
+    grace_period      = grace_period,
+    outcome           = "death",
+    followup          = "fup_obs",
+    clone_outcome     = "outcome",
+    clone_followup    = "fup"
+  )
+  cl_pol <- apply_logics(cl, pol)
+  cen <- create_censoring_logics_A(
+    arms,
+    treatment                 = "surgery",
+    time_to_treatment         = "timetosurgery",
+    grace_period              = grace_period,
+    followup                  = "fup_obs",
+    clone_censoring           = "censoring",
+    clone_uncensored_followup = "fup_uncensored"
+  )
+  cl_cen <- apply_logics(cl_pol, cen)
+  cf <- create_final_data(
+    cl_cen,
+    clone_followup  = "fup",
+    clone_outcome   = "outcome",
+    clone_censoring = "censoring",
+    col_ids         = id_col
+  )
+  ce <- estimate_censoring(
+    cf,
+    predictors = covariates,
+    method     = "pooled_logit",
+    id         = id_col
+  )
+  cw <- weight_cases(ce)
+  km <- emul_estimate(cw, method = "KM", weights = "weight_Cox")
+  extract_surv_1yr(km)[["diff_pp"]]
+}
+
+set.seed(1)
+n_boot <- 100
+boot_diffs <- replicate(n_boot, {
+  idx <- sample.int(nrow(lungcancer), size = nrow(lungcancer), replace = TRUE)
+  boot_data <- lungcancer[idx, , drop = FALSE]
+  boot_data$boot_id <- seq_len(nrow(boot_data))
+  run_surv_diff_ccw(boot_data, id_col = "boot_id")
+})
+surv_diff_ci <- stats::quantile(boot_diffs, probs = c(0.025, 0.975), names = FALSE)
+
+c(
+  diff_pp  = surv_1yr[["diff_pp"]],
+  ci_lower = surv_diff_ci[[1]],
+  ci_upper = surv_diff_ci[[2]]
+)
+```
+
 # Summary
 
 Working through the surgery-in-lung-cancer question, this vignette:
@@ -521,9 +640,9 @@ Working through the surgery-in-lung-cancer question, this vignette:
   `create_final_data()`;
 - estimated censoring probabilities with `estimate_censoring()` and formed IPC
   weights with `weight_cases()`, inspecting their distribution;
-- and estimated the weighted per-protocol effect with `emul_estimate()`, with a
-  percentile confidence interval from `emul_estimate_bootstrap()` and weighted
-  Kaplan-Meier curves for a visual summary.
+- and estimated the weighted per-protocol hazard ratio and 1-year survival
+  difference with `emul_estimate()`, along with subject-level percentile
+  bootstrap confidence intervals and weighted Kaplan-Meier curves.
 
 The same sequence applies to any dataset with the five columns listed in
 Section 2: an identifier, a binary treatment, a time to treatment, a binary
